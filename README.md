@@ -16,9 +16,31 @@ Apple Silicon Macで、SikarugirのGUIラッパーを介さずにWindows版Steam
 
 - Apple Silicon Mac
 - macOS 14.6以降
-- Xcode Command Line Tools（`clang`、`codesign`を含む）
+- Rosetta 2
+- Xcode Command Line Tools（`clang`、`codesign`、`git`を含む）
 - Python 3
-- 初回移行元となる、Steamを導入済みのSikarugir環境
+- 初回移行元となる、Steamを導入済みのSikarugir環境（未導入の場合は下の「事前準備」から進めます）
+
+## 事前準備（まっさらなMacから始める場合）
+
+すでに`~/Applications/Sikarugir/Steam.app`でWindows版Steamが動いている場合は、この節を飛ばして「導入」へ進んでください。
+
+1. Rosetta 2とXcode Command Line Toolsを入れます。
+
+   ```sh
+   softwareupdate --install-rosetta
+   xcode-select --install
+   ```
+
+2. Sikarugir Creatorを導入します（HomebrewまたはSikarugirの公式リリースから取得します）。
+
+3. Sikarugir Creatorを開き、Wine 11系エンジン（`WS12WineSikarugir11.0_*`など、D3DMetal・DXMT・DXVK3を含む版）をインストールします。
+
+4. Sikarugir Creatorで`Steam`という名前の空ラッパーを作成し、`~/Applications/Sikarugir/Steam.app`を生成します。
+
+5. 生成した`Steam.app`のConfigure画面からWindows版Steamインストーラー（`SteamSetup.exe`）を実行してSteamを導入し、起動対象を`/Program Files (x86)/Steam/Steam.exe`に設定します。
+
+6. SteamとSikarugirを完全に終了します。これで移行元の準備が完了です。
 
 ## 導入
 
