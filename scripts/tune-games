@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Inspect and reversibly tune selected game configuration files."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_PREFIX = Path.home() / "Library/Application Support/MacSteamLauncher/prefix"
+BACKUP_NAME = ".mac-steam-launcher-tune-backup.json"
+OUTLIER = Path("AppData/Local/Project_Infection/Saved/Config/Windows/GameUserSettings.ini")
+SF6 = Path("drive_c/Program Files (x86)/Steam/steamapps/common/Street Fighter 6/config.ini")
+PARTY_ANIMALS = Path("AppData/LocalLow/RecreateGames/PartyAnimals/SteamPlayerData")
+TARGETS = {"outlier": OUTLIER, "sf6": SF6}
+USER_ROOT = Path("drive_c/users")
+SYSTEM_PROFILES = {"all users", "default", "default user", "public"}
+
+HOME = Path.home()
+STANDALONE_CONTENTS = HOME / "Library/Application Support/MacSteamLauncher/engine/Contents"
+SIKARUGIR_CONTENTS = HOME / "Applications/Sikarugir/Steam.app/Contents"
+if os.environ.get("MAC_STEAM_LAUNCHER_ENGINE_CONTENTS"):
+    ENGINE_CONTENTS = Path(os.environ["MAC_STEAM_LAUNCHER_ENGINE_CONTENTS"]).expanduser()
+elif STANDALONE_CONTENTS.is_dir():
+    ENGINE_CONTENTS = STANDALONE_CONTENTS
+else:
+    ENGINE_CONTENTS = SIKARUGIR_CONTENTS
+
+
+def user_profiles(prefix: Path) -> list[Path]:
+    root = prefix / USER_ROOT
+    if not root.is_dir():
+        return []
+    return [path for path in root.iterdir() if path.is_dir()
+            and path.name.casefold() not in SYSTEM_PROFILES]
+
+
+def profile_target(prefix: Path, relative: Path) -> Path:
+    profiles = user_profiles(prefix)
+    for profile in profiles:
+        target = profile / relative
+        if target.exists():
+            return target
+    return (profiles[0] if profiles else prefix / USER_ROOT) / relative
+
+
+def target_path(prefix: Path, name: str) -> Path:
+    relative = TARGETS[name]
+    return prefix / relative if name == "sf6" else profile_target(prefix, relative)
+
+OUTLIER_KEYS = (
+    "FrameRateLimit", "sg.ResolutionQuality", "sg.GlobalIlluminationQuality",
+    "sg.ShadowQuality", "sg.ReflectionQuality", "sg.ViewDistanceQuality",
+)
+SF6_KEYS = (
+    "MaxFramerate", "ShaderWarmingEnable", "ShaderWarmed", "EffectQuality",
+    "ShadowQuality", "MeshQuality", "AudienceNumber", "ImageQualityRate", "WindowMode",
+)
+
+
+def read_ini(path: Path) -> str | None:
+    try:
+        with path.open("r", encoding="utf-8", newline="") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def values_for(text: str, keys: tuple[str, ...]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    wanted = {key.casefold(): key for key in keys}
+    for line in text.splitlines():
+        match = re.match(r"^\s*([^=;#]+?)\s*=\s*(.*?)\s*$", line)
+        if match:
+            key = match.group(1).strip()
+            canonical = wanted.get(key.casefold())
+            if canonical:
+                values[canonical] = match.group(2)
+    return values
+
+
+def show_config(label: str, path: Path, keys: tuple[str, ...]) -> dict[str, str] | None:
+    text = read_ini(path)
+    print(f"{label}: {path}")
+    if text is None:
+        print("  Config not found")
+        return None
+    values = values_for(text, keys)
+    for key in keys:
+        print(f"  {key}={values.get(key, 'ABSENT')}")
+    return values
+
+
+def load_backup(path: Path, prefix: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        backup = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Cannot read backup {path}: {exc}") from exc
+    if not isinstance(backup, dict) or backup.get("prefix") != str(prefix):
+        raise RuntimeError(f"Backup prefix does not match target prefix: {path}")
+    if not isinstance(backup.get("files"), dict):
+        raise RuntimeError(f"Invalid backup format: {path}")
+    files = backup["files"]
+    for name, target in TARGETS.items():
+        suffix = str(target)
+        legacy_names = [key for key in files if key == suffix or key.endswith("/" + suffix)]
+        for legacy_name in legacy_names:
+            if name in files and files[name] != files[legacy_name]:
+                raise RuntimeError(f"Conflicting original {name.upper()} configs in backup: {path}")
+            files.setdefault(name, files[legacy_name])
+            del files[legacy_name]
+    return backup
+
+
+def status(prefix: Path) -> int:
+    print(f"Engine root: {ENGINE_CONTENTS}")
+    show_config("OUTLIER", target_path(prefix, "outlier"), OUTLIER_KEYS)
+    sf6 = show_config("Street Fighter 6", target_path(prefix, "sf6"), SF6_KEYS)
+    if sf6:
+        if sf6.get("ShaderWarmed", "").strip().upper() == "FALSE":
+            print("  Guidance: SF6 shader warming is incomplete; allow shader preparation to finish.")
+        if sf6.get("EffectQuality", "").strip().upper() == "HIGHEST":
+            print("  Guidance: consider lowering SF6 EffectQuality if performance is poor.")
+
+    matches = sorted(path for profile in user_profiles(prefix)
+                     for path in (profile / PARTY_ANIMALS).glob("*/config.ini"))
+    if not matches:
+        print(f"Party Animals: no config.ini found under {prefix / USER_ROOT}/<user>/{PARTY_ANIMALS}")
+    for path in matches:
+        text = read_ini(path) or ""
+        found = [(key.strip(), value.strip()) for line in text.splitlines()
+                 if (m := re.match(r"^\s*([^=;#]+?)\s*=\s*(.*?)\s*$", line))
+                 for key, value in [m.groups()]
+                 if "resol" in key.casefold() or "note" in key.casefold()]
+        print(f"Party Animals: {path}")
+        if found:
+            for key, value in found:
+                print(f"  {key}={value}")
+        else:
+            print("  No resolution index or notes fields found")
+
+    backup_path = prefix / BACKUP_NAME
+    print(f"Backup: {'exists' if backup_path.is_file() else 'none'} ({backup_path})")
+    return 0
+
+
+def replace_setting(text: str, section: str, key: str, value: str) -> str:
+    pattern = re.compile(rf"^([ \t]*{re.escape(key)}[ \t]*=[ \t]*)(.*?)([ \t]*)$",
+                         re.IGNORECASE)
+    lines = text.splitlines(keepends=True)
+    current_section: str | None = None
+    count = 0
+    updated_lines: list[str] = []
+    for line in lines:
+        if line.endswith("\r\n"):
+            body, ending = line[:-2], "\r\n"
+        elif line.endswith(("\r", "\n")):
+            body, ending = line[:-1], line[-1:]
+        else:
+            body, ending = line, ""
+        stripped = body.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            current_section = stripped[1:-1].strip().casefold()
+        match = pattern.match(body) if current_section == section.casefold() else None
+        if match:
+            body = match.group(1) + value + match.group(3)
+            count += 1
+        updated_lines.append(body + ending)
+    if count == 0:
+        raise RuntimeError(f"Required setting not found in [{section}]: {key}")
+    return "".join(updated_lines)
+
+
+def atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                          dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def save_originals(prefix: Path, originals: dict[str, str], dry_run: bool) -> None:
+    backup_path = prefix / BACKUP_NAME
+    backup = load_backup(backup_path, prefix)
+    if backup is None:
+        backup = {"prefix": str(prefix), "files": {}}
+    else:
+        backup["files"] = dict(backup["files"])
+    added = {name: content for name, content in originals.items()
+             if name not in backup["files"]}
+    if added:
+        backup["files"].update(added)
+        names = ", ".join(name.upper() for name in added)
+        print(f"Backup: {'would save' if dry_run else 'saved'} original {names} config"
+              f"{'s' if len(added) > 1 else ''} to {backup_path}")
+        if not dry_run:
+            prefix.mkdir(parents=True, exist_ok=True)
+            atomic_write(backup_path, json.dumps(backup, ensure_ascii=False, indent=2) + "\n")
+    else:
+        print(f"Backup already contains originals; saved contents will be kept: {backup_path}")
+
+
+def apply_outlier(prefix: Path, fps: int, scale: int | None, dry_run: bool) -> None:
+    path = target_path(prefix, "outlier")
+    text = read_ini(path)
+    if text is None:
+        raise RuntimeError(f"OUTLIER config not found: {path}")
+    updated = replace_setting(text, "/Script/Engine.GameUserSettings",
+                              "FrameRateLimit", f"{fps:.6f}")
+    if scale is not None:
+        updated = replace_setting(updated, "ScalabilityGroups",
+                                  "sg.ResolutionQuality", f"{scale:.6f}")
+    save_originals(prefix, {"outlier": text}, dry_run)
+
+    if dry_run:
+        print(f"DRY RUN: would set FrameRateLimit={fps:.6f} in {path}")
+        if scale is not None:
+            print(f"DRY RUN: would set sg.ResolutionQuality={scale:.6f} in {path}")
+        return
+
+    atomic_write(path, updated)
+    print(f"Updated OUTLIER config: {path}")
+
+
+def apply_sf6(prefix: Path, dry_run: bool) -> None:
+    path = target_path(prefix, "sf6")
+    text = read_ini(path)
+    if text is None:
+        raise RuntimeError(f"Street Fighter 6 config not found: {path}")
+    updated = text
+    changes = (("Graphics", "EffectQuality"), ("Graphics", "AudienceNumber"),
+               ("RenderConfig", "ShadowQuality"), ("RenderConfig", "MeshQuality"))
+    for section, key in changes:
+        updated = replace_setting(updated, section, key, "LOW")
+    save_originals(prefix, {"sf6": text}, dry_run)
+    if dry_run:
+        for _, key in changes:
+            print(f"DRY RUN: would set {key}=LOW in {path}")
+        return
+    atomic_write(path, updated)
+    print(f"Updated Street Fighter 6 config: {path}")
+
+
+def outlier_performance_mode(path: Path) -> bool:
+    text = read_ini(path)
+    if text is None:
+        return False
+    return any(section.casefold() == "/script/project_infection.display"
+               and key.strip().casefold() == "bperformancemode" and value.strip().casefold() == "true"
+               for section, key, value in ini_entries(text))
+
+
+def ini_entries(text: str):
+    section = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            continue
+        match = re.match(r"^\s*([^=;#]+?)\s*=\s*(.*?)\s*$", line)
+        if match:
+            yield section, match.group(1), match.group(2)
+
+
+def apply(prefix: Path, fps: int, scale: int | None, dry_run: bool, only: str) -> int:
+    if only in ("all", "sf6"):
+        apply_sf6(prefix, dry_run)
+    if only in ("all", "outlier"):
+        outlier_path = target_path(prefix, "outlier")
+        if only == "all" and outlier_performance_mode(outlier_path):
+            print("OUTLIER already has bPerformanceMode=True; leaving OUTLIER untouched unless --only outlier is specified")
+        else:
+            apply_outlier(prefix, fps, scale, dry_run)
+    return 0
+
+
+def restore(prefix: Path, dry_run: bool) -> int:
+    backup_path = prefix / BACKUP_NAME
+    backup = load_backup(backup_path, prefix)
+    if backup is None:
+        raise RuntimeError(f"No tuning backup found: {backup_path}")
+    files = backup["files"]
+    if not files:
+        raise RuntimeError(f"Backup contains no original files: {backup_path}")
+    restore_items: list[tuple[Path, str]] = []
+    for name, content in files.items():
+        if name not in TARGETS or not isinstance(content, str) or not content:
+            raise RuntimeError(f"Invalid backup entry in {backup_path}: {name}")
+        target = target_path(prefix, name).resolve()
+        if not target.is_relative_to(prefix):
+            raise RuntimeError(f"Invalid path in backup: {name}")
+        restore_items.append((target, content))
+    for target, content in restore_items:
+        print(f"{'DRY RUN: would restore' if dry_run else 'Restore'}: {target}")
+        if not dry_run:
+            atomic_write(target, content)
+    if dry_run:
+        print(f"DRY RUN: would remove backup {backup_path}")
+    else:
+        backup_path.unlink()
+        print(f"Removed backup: {backup_path}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prefix", type=Path, default=DEFAULT_PREFIX,
+                        help="cloned prefix (default: %(default)s)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    status_parser = commands.add_parser("status", help="show selected game settings")
+    status_parser.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
+    apply_parser = commands.add_parser("apply", help="tune OUTLIER settings")
+    apply_parser.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
+    apply_parser.add_argument("--dry-run", action="store_true")
+    apply_parser.add_argument("--only", choices=("all", "sf6", "outlier"), default="all")
+    apply_parser.add_argument("--outlier-fps", type=int, default=60)
+    apply_parser.add_argument("--outlier-scale", type=int)
+    restore_parser = commands.add_parser("restore", help="restore saved original settings")
+    restore_parser.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
+    restore_parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    prefix = args.prefix.expanduser().resolve()
+    try:
+        if args.command == "status":
+            return status(prefix)
+        if args.command == "apply":
+            if args.outlier_fps <= 0:
+                raise RuntimeError("--outlier-fps must be a positive integer")
+            if args.outlier_scale is not None and args.outlier_scale <= 0:
+                raise RuntimeError("--outlier-scale must be a positive integer")
+            return apply(prefix, args.outlier_fps, args.outlier_scale, args.dry_run, args.only)
+        return restore(prefix, args.dry_run)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

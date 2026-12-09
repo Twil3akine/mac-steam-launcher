@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_app="$HOME/Applications/Sikarugir/Steam.app"
+dest="$HOME/Library/Application Support/MacSteamLauncher/engine"
+dry_run=0
+force=0
+skip_running_check=0
+archive_sikarugir=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/migrate-engine [--dry-run] [--source <path>] [--dest <path>]
+                              [--force] [--skip-running-check] [--archive-sikarugir]
+  --dry-run             Validate the source and print the migration plan.
+  --source <path>       Sikarugir Steam.app path.
+  --dest <path>         Engine directory to create (contains Contents/).
+  --force               Replace an existing engine after staging succeeds.
+  --skip-running-check  Skip Steam/wineserver process detection.
+  --archive-sikarugir   Archive Steam.app after migration when a cloned prefix exists.
+EOF
+}
+
+while (($#)); do
+  case "$1" in
+    --dry-run) dry_run=1 ;;
+    --source|--dest)
+      if (($# < 2)) || [[ -z "$2" ]]; then
+        echo "ERROR: $1 requires a path" >&2
+        exit 2
+      fi
+      value="$2"
+      if [[ "$value" == "~" ]]; then value="$HOME"; elif [[ "$value" == ~/* ]]; then value="$HOME/${value#~/}"; fi
+      if [[ "$1" == "--source" ]]; then source_app="$value"; else dest="$value"; fi
+      shift
+      ;;
+    --force) force=1 ;;
+    --skip-running-check) skip_running_check=1 ;;
+    --archive-sikarugir) archive_sikarugir=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+source_contents="$source_app/Contents"
+components=(SharedSupport/wine SharedSupport/renderer Frameworks Resources/vulkan)
+required=(
+  SharedSupport/wine/bin/wine
+  SharedSupport/wine/bin/wineserver
+  SharedSupport/renderer/d3dmetal/external/D3DMetal.framework/D3DMetal
+  SharedSupport/renderer/dxmt/wine/x86_64-unix/winemetal.so
+  Frameworks/libinotify.0.dylib
+  Resources/vulkan/icd.d/MoltenVK_icd.json
+)
+
+resolved_paths="$(python3 - "$source_app" "$dest" <<'PY'
+import os, sys
+
+def resolved(path):
+    if os.path.lexists(path):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path) or "."), os.path.basename(path))
+
+print(resolved(sys.argv[1]))
+print(resolved(sys.argv[2]))
+PY
+)"
+source_real="${resolved_paths%%$'\n'*}"
+dest_real="${resolved_paths#*$'\n'}"
+if python3 - "$source_real" "$dest_real" <<'PY'
+import os, sys
+source, dest = sys.argv[1:]
+try:
+    overlap = os.path.commonpath((source, dest)) in (source, dest)
+except ValueError:
+    overlap = False
+sys.exit(0 if overlap else 1)
+PY
+then
+  echo "ERROR: Source and destination overlap: $source_real and $dest_real" >&2
+  exit 1
+fi
+
+for path in "${components[@]}"; do
+  if [[ ! -d "$source_contents/$path" ]]; then
+    echo "ERROR: Required engine component is missing: $source_contents/$path" >&2
+    exit 1
+  fi
+done
+for path in "${required[@]}"; do
+  if [[ ! -f "$source_contents/$path" ]]; then
+    echo "ERROR: Required engine file is missing: $source_contents/$path" >&2
+    exit 1
+  fi
+done
+for path in SharedSupport/wine/bin/wine SharedSupport/wine/bin/wineserver; do
+  if [[ ! -x "$source_contents/$path" ]]; then
+    echo "ERROR: Required engine executable is not executable: $source_contents/$path" >&2
+    exit 1
+  fi
+done
+for path in SharedSupport/renderer/dxvk3/wine/x86_64-windows SharedSupport/renderer/dxvk3/wine/i386-windows; do
+  if [[ ! -d "$source_contents/$path" ]]; then
+    echo "ERROR: Required engine directory is missing: $source_contents/$path" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$source_contents/SharedSupport/renderer/d3dmetal/external/libd3dshared.dylib" ]]; then
+  echo "ERROR: Required engine file is missing: $source_contents/SharedSupport/renderer/d3dmetal/external/libd3dshared.dylib" >&2
+  exit 1
+fi
+if ! python3 - "$source_contents/Resources/vulkan/icd.d/MoltenVK_icd.json" <<'PY'
+import json, os, sys
+manifest = sys.argv[1]
+try:
+    with open(manifest, encoding="utf-8") as f:
+        library = json.load(f)["ICD"]["library_path"]
+    path = library if os.path.isabs(library) else os.path.join(os.path.dirname(manifest), library)
+    if not os.path.isfile(path) or not os.access(path, os.R_OK):
+        raise ValueError(f"library_path is missing or unreadable: {path}")
+except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    print(f"ERROR: Invalid MoltenVK ICD manifest {manifest}: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  exit 1
+fi
+if [[ ( -e "$dest" || -L "$dest" ) && $force -eq 0 ]]; then
+  echo "ERROR: Destination already exists: $dest (use --force to replace it)" >&2
+  exit 1
+fi
+
+if (( ! skip_running_check )); then
+  if ! process_list="$(ps -axo pid=,command= 2>&1)"; then
+    echo "ERROR: Could not inspect processes with ps; rerun with --skip-running-check after confirming Steam and wineserver are closed." >&2
+    echo "$process_list" >&2
+    exit 1
+  fi
+  process_hits="$(printf '%s\n' "$process_list" | python3 -c '
+import os, re, sys
+me, parent = os.getpid(), os.getppid()
+target = re.compile(r"(?:^|[/\\\s])(?:wineserver|steam\.exe|steamwebhelper\.exe)(?:\s|$)|Sikarugir/Steam\.app|/MacOS/Sikarugir", re.I)
+exclude = re.compile(r"Steam\.AppBundle|migrate-engine|prepare-prefix", re.I)
+hits = []
+for line in sys.stdin:
+    match = re.match(r"\s*(\d+)", line)
+    if match and int(match.group(1)) not in (me, parent) and not exclude.search(line) and target.search(line):
+        hits.append(line.strip())
+print("\n".join(hits))
+')"
+  if [[ -n "$process_hits" ]]; then
+    echo "ERROR: Steam or wineserver appears to be running; close it before migrating:" >&2
+    printf '%s\n' "$process_hits" >&2
+    exit 1
+  fi
+fi
+
+staging="${dest}.staging.$$"
+old="${dest}.old.$$"
+archived_app="$HOME/Library/Application Support/MacSteamLauncher/archived-sikarugir/Steam.app"
+cloned_steam="$HOME/Library/Application Support/MacSteamLauncher/prefix/drive_c/Program Files (x86)/Steam/Steam.exe"
+
+echo "Source:      $source_app"
+echo "Destination: $dest"
+echo "Components:  ${components[*]}"
+echo "Operation:   cp -c -R -P (APFS clone-on-write; preserve symlinks)"
+if (( archive_sikarugir )); then
+  echo "Archive:     $source_app -> $archived_app (requires cloned prefix with Steam.exe)"
+fi
+if (( dry_run )); then
+  echo "DRY RUN: no files were changed."
+  exit 0
+fi
+
+if [[ -e "$staging" || -L "$staging" || -e "$old" || -L "$old" ]]; then
+  echo "ERROR: Staging or rollback path already exists: $staging or $old" >&2
+  exit 1
+fi
+committed=0
+had_old=0
+cleanup() {
+  local status=$?
+  if [[ -e "$staging" || -L "$staging" ]]; then rm -rf -- "$staging" || true; fi
+  if (( status != 0 && ! committed && had_old )) && [[ -e "$old" || -L "$old" ]]; then
+    if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+      mv -- "$old" "$dest" || echo "ERROR: Could not restore previous engine from $old" >&2
+    fi
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p -- "$(dirname -- "$dest")" "$staging"
+for path in "${components[@]}"; do
+  mkdir -p -- "$staging/Contents/$(dirname -- "$path")"
+  cp -c -R -P "$source_contents/$path" "$staging/Contents/$path"
+done
+for path in "${required[@]}"; do
+  if [[ ! -f "$staging/Contents/$path" ]]; then
+    echo "ERROR: Staged engine failed verification: $staging/Contents/$path" >&2
+    exit 1
+  fi
+done
+for path in SharedSupport/wine/bin/wine SharedSupport/wine/bin/wineserver; do
+  if [[ ! -x "$staging/Contents/$path" ]]; then
+    echo "ERROR: Staged engine executable failed verification: $staging/Contents/$path" >&2
+    exit 1
+  fi
+done
+for path in SharedSupport/renderer/dxvk3/wine/x86_64-windows SharedSupport/renderer/dxvk3/wine/i386-windows; do
+  if [[ ! -d "$staging/Contents/$path" ]]; then
+    echo "ERROR: Staged engine directory failed verification: $staging/Contents/$path" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$staging/Contents/SharedSupport/renderer/d3dmetal/external/libd3dshared.dylib" ]]; then
+  echo "ERROR: Staged engine file failed verification: $staging/Contents/SharedSupport/renderer/d3dmetal/external/libd3dshared.dylib" >&2
+  exit 1
+fi
+python3 - "$staging/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json" <<'PY'
+import json, os, sys
+manifest = sys.argv[1]
+with open(manifest, encoding="utf-8") as f:
+    library = json.load(f)["ICD"]["library_path"]
+path = library if os.path.isabs(library) else os.path.join(os.path.dirname(manifest), library)
+if not os.path.isfile(path) or not os.access(path, os.R_OK):
+    raise SystemExit(f"ERROR: Staged MoltenVK library is missing or unreadable: {path}")
+PY
+
+if [[ -e "$dest" || -L "$dest" ]]; then
+  mv -- "$dest" "$old"
+  had_old=1
+  if ! mv -- "$staging" "$dest"; then
+    echo "ERROR: Could not install staged engine; restoring previous destination." >&2
+    exit 1
+  fi
+  committed=1
+  if ! rm -rf -- "$old"; then echo "WARN: New engine is installed, but old engine cleanup failed: $old" >&2; fi
+else
+  mv -- "$staging" "$dest"
+  committed=1
+fi
+echo "Engine migration complete: $dest/Contents"
+
+if (( archive_sikarugir )); then
+  if [[ ! -f "$cloned_steam" ]]; then
+    echo "ERROR: Engine migrated, but Sikarugir was not archived because the cloned prefix is missing Steam.exe: $cloned_steam" >&2
+    exit 1
+  fi
+  cloned_steam_real="$(python3 - "$cloned_steam" <<'PY'
+import os, sys
+print(os.path.realpath(sys.argv[1]))
+PY
+)"
+  if python3 - "$source_real" "$cloned_steam_real" <<'PY'
+import os, sys
+source, steam = sys.argv[1:]
+try:
+    inside = os.path.commonpath((source, steam)) == source
+except ValueError:
+    inside = False
+sys.exit(0 if inside else 1)
+PY
+  then
+    echo "ERROR: Engine migrated, but cloned prefix Steam.exe resolves inside the source app: $cloned_steam_real" >&2
+    exit 1
+  fi
+  if [[ ! -d "$source_app" ]]; then
+    echo "ERROR: Engine migrated, but source app to archive was not found: $source_app" >&2
+    exit 1
+  fi
+  if [[ -e "$archived_app" || -L "$archived_app" ]]; then
+    echo "ERROR: Engine migrated, but archive destination already exists: $archived_app" >&2
+    exit 1
+  fi
+  mkdir -p -- "$(dirname -- "$archived_app")"
+  mv -- "$source_app" "$archived_app"
+  echo "Sikarugir archived: $archived_app"
+fi

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Read-only diagnostics for the Sikarugir Steam bundle and launcher prefix."""
+from __future__ import annotations
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+HOME = Path.home()
+APP = Path(os.environ.get("SIKARUGIR_APP", str(HOME / "Applications/Sikarugir/Steam.app"))).expanduser()
+ARCHIVED_APP = HOME / "Library/Application Support/MacSteamLauncher/archived-sikarugir/Steam.app"
+STANDALONE = HOME / "Library/Application Support/MacSteamLauncher/engine/Contents"
+OVERRIDE = os.environ.get("MAC_STEAM_LAUNCHER_ENGINE_CONTENTS")
+if OVERRIDE:
+    C = Path(OVERRIDE).expanduser()
+    ENGINE_KIND = "Standalone engine"
+elif STANDALONE.is_dir():
+    C = STANDALONE
+    ENGINE_KIND = "Standalone engine"
+else:
+    C = APP / "Contents"
+    ENGINE_KIND = "Sikarugir Steam.app"
+S = C / "SharedSupport"
+SRC = (APP if APP.is_dir() else ARCHIVED_APP) / "Contents/SharedSupport/prefix"
+CLONE = Path.home() / "Library/Application Support/MacSteamLauncher/prefix"
+failures = 0
+
+def report(status, label, detail=""):
+    global failures
+    print(f"{status:4} {label}" + (f" — {detail}" if detail else ""))
+    failures += status == "FAIL"
+
+def cmd(*args):
+    try:
+        r = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return r.returncode, r.stdout.strip()
+    except OSError as e:
+        return 127, str(e)
+
+def check(path, label, executable=False, directory=False):
+    exists = path.is_dir() if directory else path.is_file()
+    ok = exists and os.access(path, os.R_OK) and (not executable or os.access(path, os.X_OK))
+    report("PASS" if ok else "FAIL", label, str(path) if ok else f"missing or unreadable: {path}")
+    return ok
+
+def macho(path, label):
+    if not check(path, label): return False
+    code, out = cmd("file", str(path))
+    ok = code == 0 and "Mach-O" in out and "x86_64" in out
+    report("PASS" if ok else "FAIL", f"{label} architecture", out or f"file exited {code}")
+    return ok
+
+def retina(prefix):
+    path = prefix / "user.reg"
+    if not path.is_file(): return "user.reg missing"
+    try: text = path.read_text(errors="replace")
+    except OSError as e: return f"unreadable ({e})"
+    section = re.search(r'^\[Software\\\\Wine\\\\Mac Driver\][^\n]*\n(.*?)(?=^\[|\Z)', text, re.M | re.S)
+    if not section: return "ABSENT"
+    value = re.search(r'^"RetinaMode"="([YN])"\s*$', section.group(1), re.M)
+    return value.group(1) if value else "ABSENT"
+
+def main():
+    print(f"Engine root: {ENGINE_KIND} ({C})")
+    macho(S / "wine/bin/wine", "Engine wine")
+    macho(S / "wine/bin/wineserver", "Engine wineserver")
+    macho(S / "wine/lib/wine/x86_64-unix/ntdll.so", "Engine ntdll.so")
+    notify = C / "Frameworks/libinotify.0.dylib"
+    check(notify, "@rpath/libinotify.0.dylib in Contents/Frameworks")
+    d = S / "renderer/d3dmetal"
+    check(d / "wine", "D3DMetal renderer wine", True, directory=True)
+    check(d / "external/libd3dshared.dylib", "D3DMetal libd3dshared.dylib")
+    macho(d / "external/D3DMetal.framework/D3DMetal", "D3DMetal framework binary")
+    x = S / "renderer/dxmt/wine"
+    for p, name in [("x86_64-windows", "x86_64-windows"), ("i386-windows", "i386-windows")]: check(x / p, f"DXMT {name}", directory=True)
+    check(x / "x86_64-unix/winemetal.so", "DXMT winemetal.so")
+    x = S / "renderer/dxvk3/wine"
+    check(x / "x86_64-windows", "DXVK3 x86_64-windows", directory=True)
+    check(x / "i386-windows", "DXVK3 i386-windows", directory=True)
+    manifest = C / "Resources/vulkan/icd.d/MoltenVK_icd.json"
+    try:
+        data = json.loads(manifest.read_text())
+        lib = data.get("ICD", {}).get("library_path")
+        if not isinstance(lib, str) or not lib: raise ValueError("ICD.library_path is missing")
+        resolved = (manifest.parent / lib).resolve() if not Path(lib).is_absolute() else Path(lib)
+        ok = resolved.is_file() and os.access(resolved, os.R_OK)
+        report("PASS" if ok else "FAIL", "MoltenVK ICD library", str(resolved) if ok else f"missing or unreadable: {resolved}")
+        if resolved.name not in {"libMoltenVK.dylib", "libMVK.dylib"}: report("FAIL", "MoltenVK ICD library name", f"unexpected filename: {resolved.name}")
+    except (OSError, json.JSONDecodeError, ValueError, AttributeError) as e: report("FAIL", "MoltenVK ICD manifest", f"{manifest}: {e}")
+    source_prefix_exists = SRC.is_dir()
+    if source_prefix_exists:
+        report("PASS", "Source Sikarugir prefix", str(SRC))
+    elif ENGINE_KIND == "Standalone engine" and CLONE.is_dir():
+        report("PASS", "Source Sikarugir prefix", "not needed; standalone engine and cloned prefix are present")
+    else:
+        report("WARN", "Source Sikarugir prefix", f"not found: {SRC}")
+    if CLONE.is_dir():
+        report("PASS", "Cloned launcher prefix", f"{CLONE}; RetinaMode={retina(CLONE)}")
+        try: same = os.path.samefile(SRC, CLONE)
+        except OSError: same = False
+        report("WARN" if same else "PASS", "Clone/source separation", "clone resolves to source" if same else "separate paths")
+    else:
+        report("WARN", "Cloned launcher prefix", f"missing: {CLONE}; next: scripts/prepare-prefix")
+        report("PASS", "Source RetinaMode", retina(SRC))
+    built = Path(__file__).resolve().parent.parent / "build/MacSteamLauncher.app"
+    if built.exists():
+        code, out = cmd("plutil", "-lint", str(built / "Contents/Info.plist"))
+        report("PASS" if code == 0 else "FAIL", "Built app Info.plist", out or str(built / "Contents/Info.plist"))
+        code, out = cmd("codesign", "--verify", "--deep", "--strict", str(built))
+        report("PASS" if code == 0 else "FAIL", "Built app codesign verification", out or "valid")
+        check(built / "Contents/Resources/AppIcon.icns", "Built app AppIcon.icns")
+    else: report("WARN", "Built app bundle", f"not built: {built}; next: scripts/build-app")
+    print("Result: " + (f"{failures} required check(s) failed" if failures else "all required engine/renderer checks passed"))
+    return 1 if failures else 0
+
+if __name__ == "__main__": sys.exit(main())

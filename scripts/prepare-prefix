@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_app="$HOME/Applications/Sikarugir/Steam.app"
+source_prefix="$source_app/Contents/SharedSupport/prefix"
+archived_prefix="$HOME/Library/Application Support/MacSteamLauncher/archived-sikarugir/Steam.app/Contents/SharedSupport/prefix"
+dest_prefix="$HOME/Library/Application Support/MacSteamLauncher/prefix"
+engine_contents="${MAC_STEAM_LAUNCHER_ENGINE_CONTENTS:-$HOME/Library/Application Support/MacSteamLauncher/engine/Contents}"
+engine_kind="Standalone engine"
+if [[ -z "${MAC_STEAM_LAUNCHER_ENGINE_CONTENTS:-}" && ! -d "$engine_contents" ]]; then
+  engine_contents="$source_app/Contents"
+  engine_kind="Sikarugir Steam.app"
+fi
+dry_run=0 force=0 skip_running_check=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/prepare-prefix [--dry-run] [--force] [--skip-running-check]
+  --dry-run             Print the plan and symlink audit without writing.
+  --force               Replace an existing destination prefix.
+  --skip-running-check  Skip process detection if ps is restricted or unavailable.
+EOF
+}
+while (($#)); do
+  case "$1" in
+    --dry-run) dry_run=1 ;;
+    --force) force=1 ;;
+    --skip-running-check) skip_running_check=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [[ ! -d "$source_prefix" || ! -f "$source_prefix/user.reg" ]]; then
+  if [[ -d "$archived_prefix" && -f "$archived_prefix/user.reg" ]]; then
+    source_prefix="$archived_prefix"
+  fi
+fi
+if [[ ! -d "$source_prefix" || ! -f "$source_prefix/user.reg" ]]; then
+  echo "ERROR: Source prefix is missing or incomplete: $source_prefix" >&2
+  exit 1
+fi
+if (( ! skip_running_check )); then
+  if ! process_list="$(ps -axo pid=,command= 2>&1)"; then
+    echo "ERROR: Could not inspect processes with ps. If listing is restricted, rerun with --skip-running-check after confirming Steam and wineserver are closed." >&2
+    echo "$process_list" >&2
+    exit 1
+  fi
+  process_hits="$(printf '%s\n' "$process_list" | python3 -c '
+import os, re, sys
+
+me = os.getpid()
+parent = os.getppid()
+target = re.compile(
+    r"(?:^|[/\\\s])(?:wineserver|steam\.exe|steamwebhelper\.exe)(?:\s|$)"
+    r"|Sikarugir/Steam\.app|/MacOS/Sikarugir",
+    re.I,
+)
+exclude = re.compile(r"Steam\.AppBundle|prepare-prefix|migrate-engine", re.I)
+hits = []
+for line in sys.stdin:
+    match = re.match(r"\s*(\d+)", line)
+    if match and int(match.group(1)) not in (me, parent) and not exclude.search(line) and target.search(line):
+        hits.append(line.strip())
+print("\n".join(hits))
+')"
+  if [[ -n "$process_hits" ]]; then
+    echo "ERROR: Steam or wineserver appears to be running; close it before preparing the clone:" >&2
+    printf '%s\n' "$process_hits" >&2
+    exit 1
+  fi
+else
+  echo "WARN: Skipping the Steam/wineserver process check. Confirm both are closed before proceeding." >&2
+fi
+if [[ -e "$dest_prefix" || -L "$dest_prefix" ]] && (( ! force )); then
+  echo "ERROR: Destination already exists: $dest_prefix (use --force to replace it)" >&2
+  exit 1
+fi
+
+echo "Engine root: $engine_kind ($engine_contents)"
+echo "Source:      $source_prefix"
+echo "Destination: $dest_prefix"
+echo "Operation:   cp -c -R -P (APFS clone-on-write; preserve symlinks)"
+if (( force )) && [[ -e "$dest_prefix" || -L "$dest_prefix" ]]; then echo "Replacement: stage and verify clone, then swap with existing destination"; fi
+echo "NOTE: Wine's Z: drive maps to /; outward user-folder symlinks share folders in \$HOME."
+echo "NOTE: cp -c requires APFS and source/destination on the same volume."
+python3 - "$source_prefix/drive_c/users" "$HOME" <<'PY'
+import os, sys
+from pathlib import Path
+root, home = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+print("Outward symlink audit (links into $HOME share access to those folders):")
+found = []
+if root.is_dir():
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in list(dirs) + files:
+            link = Path(current) / name
+            if link.is_symlink():
+                try:
+                    target = link.resolve(strict=False)
+                    target.relative_to(home)
+                except (OSError, ValueError):
+                    continue
+                found.append((str(link.relative_to(root)), str(target)))
+                if name in dirs: dirs.remove(name)
+if found:
+    for rel, target in found: print(f"  {rel} -> {target}")
+else: print("  No links under this user directory point into $HOME.")
+PY
+if (( dry_run )); then echo "DRY RUN: no files were changed."; exit 0; fi
+
+staging_prefix="${dest_prefix}.staging.$$"
+old_prefix="${dest_prefix}.old.$$"
+committed=0
+had_old=0
+if [[ -e "$staging_prefix" || -L "$staging_prefix" || -e "$old_prefix" || -L "$old_prefix" ]]; then
+  echo "ERROR: Staging or rollback path already exists for this process." >&2
+  exit 1
+fi
+cleanup() {
+  local status=$?
+  if [[ -e "$staging_prefix" || -L "$staging_prefix" ]]; then rm -rf "$staging_prefix" || true; fi
+  if (( status != 0 && ! committed && had_old )) && [[ -e "$old_prefix" || -L "$old_prefix" ]]; then
+    if [[ -e "$dest_prefix" || -L "$dest_prefix" ]]; then rm -rf "$dest_prefix" || true; fi
+    if [[ ! -e "$dest_prefix" && ! -L "$dest_prefix" ]]; then
+      mv "$old_prefix" "$dest_prefix" || echo "ERROR: Could not restore previous destination from $old_prefix" >&2
+    fi
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$(dirname "$dest_prefix")"
+cp -c -R -P "$source_prefix" "$staging_prefix"
+if [[ ! -f "$staging_prefix/drive_c/Program Files (x86)/Steam/Steam.exe" || ! -f "$staging_prefix/user.reg" ]]; then
+  echo "ERROR: Staged prefix failed verification: $staging_prefix" >&2
+  exit 1
+fi
+if [[ -e "$dest_prefix" || -L "$dest_prefix" ]]; then
+  mv "$dest_prefix" "$old_prefix"
+  had_old=1
+  if ! mv "$staging_prefix" "$dest_prefix"; then
+    echo "ERROR: Could not install staged prefix; restoring previous destination." >&2
+    exit 1
+  fi
+  committed=1
+  if ! rm -rf "$old_prefix"; then echo "WARN: New prefix is installed, but old prefix cleanup failed: $old_prefix" >&2; fi
+else
+  mv "$staging_prefix" "$dest_prefix"
+  committed=1
+fi
+echo "Prefix clone created: $dest_prefix"

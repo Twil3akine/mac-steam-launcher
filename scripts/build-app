@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "${script_dir}/.." && pwd)"
+install_app=false
+
+if (($# > 1)); then
+	printf 'Usage: %s [--install]\n' "$0" >&2
+	exit 2
+fi
+if (($# == 1)); then
+	if [[ "$1" == "--install" ]]; then
+		install_app=true
+	else
+		printf 'Unknown option: %s\nUsage: %s [--install]\n' "$1" "$0" >&2
+		exit 2
+	fi
+fi
+
+app_bundle="${repo_root}/build/MacSteamLauncher.app"
+contents="${app_bundle}/Contents"
+resources="${contents}/Resources"
+
+rm -rf -- "$app_bundle"
+mkdir -p -- "${contents}/MacOS" "${resources}/launcher"
+
+clang -arch arm64 -O2 -Wall -Wextra -Werror \
+	-mmacosx-version-min=14.6 \
+	"${repo_root}/native/main.c" \
+	-o "${contents}/MacOS/MacSteamLauncher"
+cp -- "${repo_root}/bundle/Info.plist" "${contents}/Info.plist"
+
+if [[ -f "${repo_root}/launcher/launch.py" ]]; then
+	cp -- "${repo_root}/launcher/launch.py" "${resources}/launcher/launch.py"
+	chmod +x "${resources}/launcher/launch.py"
+fi
+if [[ -f "${repo_root}/profiles.json" ]]; then
+	cp -- "${repo_root}/profiles.json" "${resources}/profiles.json"
+fi
+if [[ -f "${repo_root}/bundle/AppIcon.icns" ]]; then
+	cp -- "${repo_root}/bundle/AppIcon.icns" "${resources}/AppIcon.icns"
+fi
+
+plutil -lint "${contents}/Info.plist"
+codesign --force --sign - --timestamp=none "$app_bundle"
+codesign --verify --strict --verbose=2 "$app_bundle"
+
+if [[ "$install_app" == true ]]; then
+	install_dir="${HOME}/Applications"
+	install_target="${install_dir}/MacSteamLauncher.app"
+	staging="${install_target}.staging.$$"
+	old="${install_target}.old.$$"
+	mkdir -p -- "$install_dir"
+	if [[ -e "$staging" || -L "$staging" || -e "$old" || -L "$old" ]]; then
+		printf 'ERROR: Staging or rollback path already exists: %s or %s\n' "$staging" "$old" >&2
+		exit 1
+	fi
+	cp -R -- "$app_bundle" "$staging"
+	codesign --verify --strict --verbose=2 "$staging"
+	had_old=false
+	if [[ -e "$install_target" || -L "$install_target" ]]; then
+		mv -- "$install_target" "$old"
+		had_old=true
+	fi
+	if ! mv -- "$staging" "$install_target"; then
+		if [[ "$had_old" == true ]]; then mv -- "$old" "$install_target"; fi
+		printf 'ERROR: Could not install staged app.\n' >&2
+		exit 1
+	fi
+	if [[ "$had_old" == true ]]; then rm -rf -- "$old"; fi
+fi

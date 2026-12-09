@@ -1,0 +1,32 @@
+{
+  "profiles": {
+    "steam": {
+      "backend": "d3dmetal",
+      "steam_args": [],
+      "description": "Steam client UI (visible, D3DMetal)"
+    },
+    "sf6": {
+      "backend": "d3dmetal",
+      "app_id": 1364780,
+      "steam_args": ["-silent", "-applaunch", "1364780"],
+      "description": "Street Fighter 6",
+      "notes": "DX12 title; expect shader warming during initial play."
+    },
+    "party-animals": {
+      "backend": "dxmt",
+      "fallback_backend": "dxvk3",
+      "app_id": 1260320,
+      "steam_args": ["-silent", "-applaunch", "1260320"],
+      "dxmt_exe": "PartyAnimals.exe",
+      "description": "Party Animals",
+      "notes": "Unity DX11 title."
+    },
+    "outlier": {
+      "backend": "d3dmetal",
+      "app_id": 5207980,
+      "steam_args": ["-silent", "-applaunch", "5207980"],
+      "description": "Outlier",
+      "notes": "Uses its default RHI and ships D3D12Core; optional experiment: --backend dxmt -- -dx11."
+    }
+  }
+}

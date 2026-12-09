@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Read or change RetinaMode and Wine DPI settings in a Sikarugir prefix."""
+from __future__ import annotations
+import argparse, json, os, re, shlex, subprocess, sys
+from pathlib import Path
+
+DEFAULT_PREFIX = Path.home() / "Library/Application Support/MacSteamLauncher/prefix"
+HOME = Path.home()
+STANDALONE_CONTENTS = HOME / "Library/Application Support/MacSteamLauncher/engine/Contents"
+SIKARUGIR_CONTENTS = HOME / "Applications/Sikarugir/Steam.app/Contents"
+if os.environ.get("MAC_STEAM_LAUNCHER_ENGINE_CONTENTS"):
+    ENGINE_CONTENTS = Path(os.environ["MAC_STEAM_LAUNCHER_ENGINE_CONTENTS"]).expanduser()
+elif STANDALONE_CONTENTS.is_dir():
+    ENGINE_CONTENTS = STANDALONE_CONTENTS
+else:
+    ENGINE_CONTENTS = SIKARUGIR_CONTENTS
+WINE = ENGINE_CONTENTS / "SharedSupport/wine/bin/wine"
+
+def read_reg_value(prefix: Path, key: str, name: str, pattern: str) -> str:
+    path = prefix / "user.reg"
+    if not path.is_file(): raise RuntimeError(f"user.reg not found: {path}")
+    text = path.read_text(errors="replace")
+    section = re.search(r'^\[' + re.escape(key) + r'\][^\n]*\n(.*?)(?=^\[|\Z)', text, re.M | re.S)
+    if not section: return "ABSENT"
+    value = re.search(pattern, section.group(1), re.M)
+    return value.group(1) if value else "ABSENT"
+
+def read_value(prefix: Path) -> str:
+    return read_reg_value(prefix, r"Software\\Wine\\Mac Driver", "RetinaMode",
+                          r'^"RetinaMode"="([YN])"\s*$')
+
+def read_logpixels(prefix: Path, key: str) -> str:
+    value = read_reg_value(prefix, key, "LogPixels",
+                           r'^"LogPixels"=dword:([0-9a-fA-F]{8})\s*$')
+    return str(int(value, 16)) if value != "ABSENT" else value
+
+def write_reg_value(prefix: Path, key: str, name: str, value: str, value_type: str,
+                    dry_run: bool) -> int:
+    if value == "ABSENT":
+        command = ["delete", key, "/v", name, "/f"]
+    else:
+        command = ["add", key, "/v", name, "/t", value_type, "/d", value, "/f"]
+    return call_reg(prefix, command, dry_run)
+
+def call_reg(prefix: Path, args: list[str], dry_run: bool) -> int:
+    env = os.environ.copy()
+    contents = ENGINE_CONTENTS
+    wine_root = contents / "SharedSupport" / "wine"
+    wine_lib = wine_root / "lib" / "wine"
+    frameworks = contents / "Frameworks"
+    gst_lib = frameworks / "GStreamer.framework" / "Versions" / "Current" / "lib"
+    env.update({
+        "WINEPREFIX": str(prefix),
+        "WINESERVER": str(WINE.parent / "wineserver"),
+        "PATH": f"{wine_root}/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "WINEDLLPATH": ":".join(str(wine_lib / part) for part in
+                                  ("x86_64-windows", "i386-windows", "x86_64-unix")),
+        "DYLD_FALLBACK_LIBRARY_PATH": f"{wine_root}/lib:{frameworks}:{gst_lib}:/usr/lib",
+        "GST_PLUGIN_PATH": str(gst_lib / "gstreamer-1.0"),
+        "SikarugirAppWine11": "1",
+        "WINEMSYNC": "1",
+        "WINEDEBUG": "-all",
+    })
+    command = [str(WINE), "reg", *args]
+    if dry_run:
+        print("DRY RUN: " + " ".join(shlex.quote(x) for x in command))
+        for key in ("WINEPREFIX", "WINESERVER", "PATH", "WINEDLLPATH",
+                    "DYLD_FALLBACK_LIBRARY_PATH", "SikarugirAppWine11", "WINEMSYNC", "WINEDEBUG"):
+            print(f"Environment: {key}={env[key]}")
+        return 0
+    if not WINE.is_file(): raise RuntimeError(f"Bundled Wine executable not found: {WINE}")
+    return subprocess.run(command, env=env, check=False).returncode
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("status", "off", "on", "restore"))
+    parser.add_argument("--prefix", type=Path, default=DEFAULT_PREFIX)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    prefix = args.prefix.expanduser().resolve()
+    backup = prefix / ".mac-steam-launcher-retina-backup.json"
+    try:
+        value = read_value(prefix)
+        desktop_logpixels = read_logpixels(prefix, r"Control Panel\\Desktop")
+        fonts_logpixels = read_logpixels(prefix, r"Software\\Wine\\Fonts")
+        saved = None
+        had_backup = backup.exists()
+        if had_backup:
+            saved = json.loads(backup.read_text())
+            saved_value = saved.get("previous_value", saved.get("value"))
+            if saved_value not in {"Y", "N", "ABSENT"}: raise ValueError(f"Invalid backup: {backup}")
+            if saved.get("prefix") != str(prefix):
+                raise ValueError(f"Backup prefix does not match target prefix: {backup}")
+            for field in ("previous_desktop_logpixels", "previous_fonts_logpixels"):
+                dpi = saved.get(field)
+                if dpi is not None and dpi != "ABSENT" and str(dpi) not in {"96", "192"}:
+                    raise ValueError(f"Invalid {field} in backup: {backup}")
+        if args.action == "status":
+            print(f"Prefix: {prefix}\nRetinaMode: {value}")
+            print(f"Desktop LogPixels: {desktop_logpixels}\nFonts LogPixels: {fonts_logpixels}")
+            if saved:
+                print(f"Saved backup: {saved_value} ({backup})")
+                print(f"Saved desktop LogPixels: {saved.get('previous_desktop_logpixels', '192')}")
+                print(f"Saved fonts LogPixels: {saved.get('previous_fonts_logpixels', '192')}")
+            else:
+                print("Saved backup: none")
+            return 0
+        if args.action in {"off", "on"}:
+            target = "N" if args.action == "off" else "Y"
+            dpi = "96" if args.action == "off" else "192"
+            if saved:
+                saved.setdefault("previous_value", saved_value)
+                saved.setdefault("previous_desktop_logpixels", desktop_logpixels)
+                saved.setdefault("previous_fonts_logpixels", fonts_logpixels)
+                saved.setdefault("prefix", str(prefix))
+            else:
+                saved = {"previous_value": value, "value": value,
+                         "previous_desktop_logpixels": desktop_logpixels,
+                         "previous_fonts_logpixels": fonts_logpixels,
+                         "prefix": str(prefix)}
+            if had_backup:
+                print(f"Existing backup kept: {saved_value} ({backup})")
+            else:
+                print(f"Backup: {value} ({backup})")
+            if args.dry_run:
+                print(f"DRY RUN: would save backup with RetinaMode={saved['previous_value']}, desktop LogPixels={saved['previous_desktop_logpixels']}, fonts LogPixels={saved['previous_fonts_logpixels']} to {backup}")
+            else:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup.write_text(json.dumps(saved, indent=2) + "\n")
+            for key, name, setting, value_type in (
+                (r"HKCU\Software\Wine\Mac Driver", "RetinaMode", target, "REG_SZ"),
+                (r"HKCU\Control Panel\Desktop", "LogPixels", dpi, "REG_DWORD"),
+                (r"HKCU\Software\Wine\Fonts", "LogPixels", dpi, "REG_DWORD"),
+            ):
+                code = write_reg_value(prefix, key, name, setting, value_type, args.dry_run)
+                if code: return code
+            if not args.dry_run: print(f"RetinaMode={target}, LogPixels={dpi} in {prefix}")
+            return 0
+        if not saved: raise RuntimeError(f"No saved RetinaMode backup found: {backup}")
+        old = saved_value
+        old_desktop = str(saved.get("previous_desktop_logpixels", "192"))
+        old_fonts = str(saved.get("previous_fonts_logpixels", "192"))
+        for key, name, setting, value_type in (
+            (r"HKCU\Software\Wine\Mac Driver", "RetinaMode", old, "REG_SZ"),
+            (r"HKCU\Control Panel\Desktop", "LogPixels", old_desktop, "REG_DWORD"),
+            (r"HKCU\Software\Wine\Fonts", "LogPixels", old_fonts, "REG_DWORD"),
+        ):
+            code = write_reg_value(prefix, key, name, setting, value_type, args.dry_run)
+            if code: return code
+        if args.dry_run: print(f"DRY RUN: would remove backup {backup}")
+        else:
+            backup.unlink()
+            print(f"Restored RetinaMode={old}, desktop LogPixels={old_desktop}, fonts LogPixels={old_fonts}; removed {backup}")
+        return 0
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+if __name__ == "__main__": sys.exit(main())
