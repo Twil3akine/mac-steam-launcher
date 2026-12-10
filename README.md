@@ -101,6 +101,8 @@ open -a "$HOME/Applications/MacSteamLauncher.app" --args sf6 --backend d3dmetal 
 
 - `--backend`は`d3dmetal`、`dxmt`、`dxvk3`から選びます。
 - `--max-fps`はゲームのFPS上限を指定します。
+- `--no-dxr`はD3DMetalでDXRレイトレーシングの公開を無効にします。M3以降のMacでは既定で有効です。
+- `--metalfx`はD3DMetalでMetalFXを有効にします。
 - `--hud`はMetal HUDを有効にします。
 - `--dry-run`は起動内容を表示し、ゲームを起動しません。
 - `--print-env`は起動環境変数を表示します。
@@ -111,16 +113,19 @@ open -a "$HOME/Applications/MacSteamLauncher.app" --args sf6 --backend d3dmetal 
 {
   "profiles": {
     "my-game": {
-      "backend": "dxmt",
+      "backend": "d3dmetal",
       "steam_args": ["-silent", "-applaunch", "<Steam App ID>"],
-      "dxmt_exe": "MyGame-Win64-Shipping.exe",
+      "default_max_fps": 60,
+      "no_dxr": true,
+      "metalfx": true,
+      "rosetta_avx": true,
       "description": "My game"
     }
   }
 }
 ```
 
-独自のJSONを使う場合は、起動時に`--profiles`でファイルを指定します。プロファイルで`dxmt_exe`を指定すると、`--max-fps`のDXMT設定をその実行ファイルに限定できます。
+独自のJSONを使う場合は、起動時に`--profiles`でファイルを指定します。プロファイルで`dxmt_exe`を指定すると、`--max-fps`のDXMT設定をその実行ファイルに限定できます。`default_max_fps`はCLIで`--max-fps`を指定しない場合に使い、`no_dxr`と`metalfx`はD3DMetal使用時に限り対応する環境変数を設定します。`rosetta_avx`はRosettaでAVXを公開します。
 
 ### ゲーム設定の調整
 

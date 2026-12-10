@@ -295,6 +295,68 @@ class LauncherIntegrationTests(unittest.TestCase):
                     for key in absent:
                         self.assertNotIn(key, child_env)
 
+    def test_d3dmetal_toggles_and_profile_defaults(self):
+        with tempfile.TemporaryDirectory(prefix="mac-steam-launcher d3dmetal options ") as raw:
+            temp = Path(raw)
+            home, contents = temp / "home", temp / ENGINE_NAME / "Contents"
+            home.mkdir()
+            make_engine(contents)
+            env_base = base_env(home, contents)
+            env_base.pop("MAC_STEAM_LAUNCHER_PROFILE", None)
+            env_base.update({"D3DM_SUPPORT_DXR": "1", "D3DM_ENABLE_METALFX": "1"})
+
+            for backend in BACKENDS:
+                with self.subTest(backend=backend):
+                    output = temp / f"{backend}.json"
+                    child = make_executable(temp / f"child-{backend}", recorder_script(output))
+                    env = dict(env_base, MAC_STEAM_LAUNCHER_FAKE_CHILD=str(child))
+                    result = run([str(BINARY), "sf6", "--backend", backend,
+                                  "--no-dxr", "--metalfx"], env=env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    child_env = json.loads(output.read_text(encoding="utf-8"))["env"]
+                    if backend == "d3dmetal":
+                        self.assertEqual(child_env.get("D3DM_SUPPORT_DXR"), "0")
+                        self.assertEqual(child_env.get("D3DM_ENABLE_METALFX"), "1")
+                    else:
+                        self.assertNotIn("D3DM_SUPPORT_DXR", child_env)
+                        self.assertNotIn("D3DM_ENABLE_METALFX", child_env)
+
+            output = temp / "omitted.json"
+            child = make_executable(temp / "child-omitted", recorder_script(output))
+            env = dict(env_base, MAC_STEAM_LAUNCHER_FAKE_CHILD=str(child))
+            result = run([str(BINARY), "sf6"], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            child_env = json.loads(output.read_text(encoding="utf-8"))["env"]
+            self.assertNotIn("D3DM_SUPPORT_DXR", child_env)
+            self.assertNotIn("D3DM_ENABLE_METALFX", child_env)
+
+            override_path = home / ".config/mac-steam-launcher/profiles.json"
+            override_path.parent.mkdir(parents=True)
+            override_path.write_text(json.dumps({"profiles": {
+                "profile-options": {
+                    "backend": "d3dmetal", "steam_args": [], "no_dxr": True,
+                    "default_max_fps": 90, "rosetta_avx": True
+                }
+            }}), encoding="utf-8")
+            output = temp / "profile-options.json"
+            child = make_executable(temp / "child-profile-options", recorder_script(output))
+            env = dict(env_base, MAC_STEAM_LAUNCHER_FAKE_CHILD=str(child))
+            result = run([str(BINARY), "profile-options"], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            child_env = json.loads(output.read_text(encoding="utf-8"))["env"]
+            self.assertEqual(child_env.get("D3DM_SUPPORT_DXR"), "0")
+            self.assertEqual(child_env.get("D3DM_MAX_FPS"), "90")
+            self.assertEqual(child_env.get("ROSETTA_ADVERTISE_AVX"), "1")
+            self.assertNotIn("D3DM_ENABLE_METALFX", child_env)
+
+            output = temp / "profile-options-cli-override.json"
+            child = make_executable(temp / "child-profile-options-cli", recorder_script(output))
+            env = dict(env_base, MAC_STEAM_LAUNCHER_FAKE_CHILD=str(child))
+            result = run([str(BINARY), "profile-options", "--max-fps", "120"], env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            child_env = json.loads(output.read_text(encoding="utf-8"))["env"]
+            self.assertEqual(child_env.get("D3DM_MAX_FPS"), "120")
+
     def test_3_passthrough_accepts_profile_after_options(self):
         with tempfile.TemporaryDirectory(prefix="mac-steam-launcher passthrough ") as raw:
             temp = Path(raw)

@@ -17,7 +17,8 @@ BASE_ENV_KEYS = (
     "SSH_AUTH_SOCK", "XPC_FLAGS", "XPC_SERVICE_NAME", "__CF_USER_TEXT_ENCODING",
     "DISPLAY",
 )
-CAP_ENV_KEYS = ("DXVK_CONFIG", "DXVK_FRAME_RATE", "DXMT_CONFIG", "D3DM_MAX_FPS")
+CAP_ENV_KEYS = ("DXVK_CONFIG", "DXVK_FRAME_RATE", "DXMT_CONFIG", "D3DM_MAX_FPS",
+                "D3DM_SUPPORT_DXR", "D3DM_ENABLE_METALFX")
 
 
 def absolute_path(value: str | Path) -> str:
@@ -44,13 +45,16 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--profiles", help="Path to profiles.json")
     p.add_argument("--profile", dest="profile_option")
     p.add_argument("--backend", choices=BACKENDS)
-    p.add_argument("--max-fps", type=nonnegative_int, default=0, metavar="INT")
+    p.add_argument("--max-fps", type=nonnegative_int, metavar="INT")
     p.add_argument("--engine-contents", help="Path to engine Contents")
     p.add_argument("--prefix", help="Use this Wine prefix")
     p.add_argument("--shared-prefix", action="store_true")
     p.add_argument("--debug", default="-all", help="Value for WINEDEBUG")
     p.add_argument("--hud", action="store_true")
     p.add_argument("--rosetta-avx", action="store_true")
+    p.add_argument("--no-dxr", action="store_true",
+                   help="Disable D3DMetal DXR raytracing exposure (on by default on M3+ Macs)")
+    p.add_argument("--metalfx", action="store_true", help="Enable MetalFX for D3DMetal")
     p.add_argument("--dxvk-async", action="store_true")
     p.add_argument("--mvk-fast-math", action="store_true")
     p.add_argument("--vk-legacy-icd", action="store_true")
@@ -109,6 +113,10 @@ def resolve(args: argparse.Namespace, profiles: dict) -> dict:
     if backend not in BACKENDS:
         raise ValueError(f"Unsupported backend in profile {args.profile!r}: {backend!r}")
 
+    max_fps = args.max_fps
+    if max_fps is None:
+        max_fps = profile.get("default_max_fps", 0)
+
     contents = engine_contents(args)
     wine_root = contents / "SharedSupport" / "wine"
     lib = wine_root / "lib" / "wine"
@@ -147,6 +155,10 @@ def resolve(args: argparse.Namespace, profiles: dict) -> dict:
             "WINEDLLPATH_DXMT": str(renderer / "dxmt" / "wine"),
             "DXMT_ALLOW_CROSS_PROCESS_SWAPCHAIN": "1",
         })
+        if args.no_dxr or profile.get("no_dxr", False):
+            env["D3DM_SUPPORT_DXR"] = "0"
+        if args.metalfx or profile.get("metalfx", False):
+            env["D3DM_ENABLE_METALFX"] = "1"
     elif backend == "dxmt":
         env.update({
             "WINEDLLPATH_DXMT": str(renderer / "dxmt" / "wine"),
@@ -167,19 +179,19 @@ def resolve(args: argparse.Namespace, profiles: dict) -> dict:
         if args.vk_legacy_icd:
             env["VK_ICD_FILENAMES"] = str(icd)
 
-    if args.max_fps > 0:
+    if max_fps > 0:
         if backend == "dxmt":
             dxmt_exe = profile.get("dxmt_exe")
-            setting = f"d3d11.preferredMaxFrameRate={args.max_fps}"
+            setting = f"d3d11.preferredMaxFrameRate={max_fps}"
             env["DXMT_CONFIG"] = f"[{dxmt_exe}];{setting}" if dxmt_exe else setting
         elif backend == "d3dmetal":
-            env["D3DM_MAX_FPS"] = str(args.max_fps)
+            env["D3DM_MAX_FPS"] = str(max_fps)
         else:
-            env["DXVK_CONFIG"] = f"dxvk.maxFrameRate = {args.max_fps}"
+            env["DXVK_CONFIG"] = f"dxvk.maxFrameRate = {max_fps}"
 
     if args.hud:
         env["MTL_HUD_ENABLED"] = "1"
-    if args.rosetta_avx:
+    if args.rosetta_avx or profile.get("rosetta_avx", False):
         env["ROSETTA_ADVERTISE_AVX"] = "1"
 
     child = os.environ.get("MAC_STEAM_LAUNCHER_FAKE_CHILD")
