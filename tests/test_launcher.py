@@ -475,7 +475,12 @@ class LauncherIntegrationTests(unittest.TestCase):
             temp = Path(raw)
             home, contents = temp / "home", temp / ENGINE_NAME / "Contents"
             home.mkdir()
-            make_engine(contents, fake_wineserver="#!/bin/sh\nexit 23\n")
+            make_engine(contents, fake_wineserver=(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"-w\" ]; then exit 23; fi\n"
+                "if [ \"$1\" = \"-k\" ]; then exit 0; fi\n"
+                "exit 1\n"
+            ))
             env = base_env(home, contents)
             prefix = temp / "prefix"
             make_steam_install(prefix)
@@ -526,28 +531,53 @@ class LauncherIntegrationTests(unittest.TestCase):
             home, contents = temp / "home", temp / ENGINE_NAME / "Contents"
             home.mkdir()
             child_record = temp / "wine.json"
-            server_record = temp / "wineserver.json"
-            fake_wine = recorder_script(child_record)
-            fake_server = (
-                f"#!{sys.executable}\nimport json, os, sys, time\n"
-                "time.sleep(0.4)\n"
-                f"with open({str(server_record)!r}, 'w', encoding='utf-8') as f:\n"
+            event_record = temp / "launch-order.jsonl"
+            server_record = temp / "wineserver.jsonl"
+            fake_wine = (
+                f"#!{sys.executable}\nimport json, os, sys\n"
+                f"with open({str(event_record)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps('EXEC') + '\\n')\n"
+                f"with open({str(child_record)!r}, 'w', encoding='utf-8') as f:\n"
                 "    json.dump({'argv': sys.argv, 'env': dict(os.environ)}, f)\n"
+            )
+            fake_server = (
+                f"#!{sys.executable}\nimport json, sys, time\n"
+                f"with open({str(server_record)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv) + '\\n')\n"
+                "    f.flush()\n"
+                f"with open({str(event_record)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[-1]) + '\\n')\n"
+                "if sys.argv[-1] == '-w': time.sleep(0.65)\n"
             )
             make_engine(contents, fake_wine=fake_wine, fake_wineserver=fake_server)
             env = base_env(home, contents)
             prefix = temp / "wait prefix"
             make_steam_install(prefix)
             started = time.monotonic()
-            first = run([str(BINARY), "--prefix", str(prefix)], env=env, timeout=8)
-            elapsed = time.monotonic() - started
-            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            self.assertGreaterEqual(elapsed, 0.35, f"launcher returned before wineserver wait ({elapsed:.3f}s)")
+            first = subprocess.Popen([str(BINARY), "--prefix", str(prefix)], cwd=ROOT, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.monotonic() + 8
+            while (not server_record.exists() or len(server_record.read_text().splitlines()) < 2) and \
+                    first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
             self.assertTrue(child_record.is_file())
             self.assertTrue(server_record.is_file())
-            self.assertEqual(json.loads(server_record.read_text())["argv"], [
-                str((contents / "SharedSupport/wine/bin/wineserver").resolve()), "-w"
-            ])
+            invocations = [json.loads(line) for line in server_record.read_text().splitlines()]
+            server_path = str((contents / "SharedSupport/wine/bin/wineserver").resolve())
+            self.assertEqual(invocations[:2], [[server_path, "-k"], [server_path, "-w"]])
+            self.assertEqual([json.loads(line) for line in event_record.read_text().splitlines()],
+                             ["-k", "EXEC", "-w"])
+            second = run([str(BINARY), "--prefix", str(prefix)], env=env, timeout=8)
+            self.assertNotEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertIn("another MacSteamLauncher session is already active", second.stderr)
+            stdout, stderr = first.communicate(timeout=8)
+            elapsed = time.monotonic() - started
+            self.assertEqual(first.returncode, 0, stdout + stderr)
+            self.assertGreaterEqual(elapsed, 0.6, f"launcher returned before wineserver -w finished ({elapsed:.3f}s)")
+            invocations = [json.loads(line) for line in server_record.read_text().splitlines()]
+            self.assertEqual(invocations, [[server_path, "-k"], [server_path, "-w"], [server_path, "-k"]])
+            self.assertEqual([json.loads(line) for line in event_record.read_text().splitlines()],
+                             ["-k", "EXEC", "-w", "-k"])
             second = run([str(BINARY), "--prefix", str(prefix)], env=env, timeout=8)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
 

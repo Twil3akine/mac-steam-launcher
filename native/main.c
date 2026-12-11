@@ -24,8 +24,10 @@ extern char **environ;
 #define SPEC_LIMIT (1024U * 1024U)
 
 static volatile sig_atomic_t active_child = -1;
+static volatile sig_atomic_t supervisor_signal = 0;
 
 static void forward_signal(int signo) {
+    supervisor_signal = signo;
     pid_t child = (pid_t)active_child;
     if (child > 0) {
         (void)kill(child, signo);
@@ -375,6 +377,7 @@ static int spawn_and_wait(const char *path, char **args, char **env, pid_t *pid_
     }
     *pid_out = pid;
     active_child = (sig_atomic_t)pid;
+    if (supervisor_signal != 0) (void)kill(pid, (int)supervisor_signal);
     int status;
     if (wait_for(pid, &status) != 0) {
         perror("MacSteamLauncher: waitpid");
@@ -482,15 +485,26 @@ int main(int argc, char **argv) {
     (void)sigaction(SIGTERM, &action, NULL);
 
     pid_t child = -1;
-    int result = spawn_and_wait(spec.executable, spec.args, spec.env, &child);
-    if (result >= 0 && spec.wineserver != NULL && spec.wineserver[0] != '\0') {
-        const char *skip = getenv("MAC_STEAM_LAUNCHER_SKIP_WINESERVER_WAIT");
-        if (skip == NULL || strcmp(skip, "1") != 0) {
+    const char *skip = getenv("MAC_STEAM_LAUNCHER_SKIP_WINESERVER_WAIT");
+    bool manage_wineserver = spec.wineserver != NULL && spec.wineserver[0] != '\0' &&
+                             (skip == NULL || strcmp(skip, "1") != 0);
+    if (manage_wineserver) {
+        char *kill_args[] = {"wineserver", "-k", NULL};
+        (void)spawn_and_wait(spec.wineserver, kill_args, spec.env, &child);
+    }
+
+    int result = supervisor_signal != 0 ? 128 + (int)supervisor_signal :
+                 spawn_and_wait(spec.executable, spec.args, spec.env, &child);
+    if (manage_wineserver && result >= 0) {
+        int wait_result = 0;
+        if (supervisor_signal == 0) {
             char *wait_args[] = {"wineserver", "-w", NULL};
-            int wait_result = spawn_and_wait(spec.wineserver, wait_args, spec.env, &child);
-            if (wait_result < 0) result = 1;
-            else if (result == 0 && wait_result != 0) result = wait_result;
+            wait_result = spawn_and_wait(spec.wineserver, wait_args, spec.env, &child);
         }
+        if (result == 0 && wait_result != 0) result = wait_result < 0 ? 1 : wait_result;
+
+        char *kill_args[] = {"wineserver", "-k", NULL};
+        (void)spawn_and_wait(spec.wineserver, kill_args, spec.env, &child);
     }
 
     (void)flock(lock_fd, LOCK_UN);
