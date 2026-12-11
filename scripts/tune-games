@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +20,8 @@ PARTY_ANIMALS = Path("AppData/LocalLow/RecreateGames/PartyAnimals/SteamPlayerDat
 TARGETS = {"outlier": OUTLIER, "sf6": SF6}
 USER_ROOT = Path("drive_c/users")
 SYSTEM_PROFILES = {"all users", "default", "default user", "public"}
+STEAM_ROOT = Path("drive_c/Program Files (x86)/Steam")
+STEAM_COMMON_REDISTRIBUTABLES = "228980"
 
 HOME = Path.home()
 STANDALONE_CONTENTS = HOME / "Library/Application Support/MacSteamLauncher/engine/Contents"
@@ -117,6 +121,217 @@ def load_backup(path: Path, prefix: Path) -> dict | None:
     return backup
 
 
+def steam_localconfigs(prefix: Path) -> list[tuple[str, Path]]:
+    userdata = prefix / STEAM_ROOT / "userdata"
+    if not userdata.is_dir():
+        return []
+    return sorted((entry.name, entry / "config" / "localconfig.vdf")
+                  for entry in userdata.iterdir()
+                  if entry.is_dir() and (entry / "config" / "localconfig.vdf").is_file())
+
+
+def installed_appids(prefix: Path) -> list[str]:
+    steamapps = prefix / STEAM_ROOT / "steamapps"
+    if not steamapps.is_dir():
+        return []
+    appids = set()
+    for manifest in steamapps.glob("appmanifest_*.acf"):
+        match = re.fullmatch(r"appmanifest_(\d+)\.acf", manifest.name)
+        if match and match.group(1) != STEAM_COMMON_REDISTRIBUTABLES:
+            appids.add(match.group(1))
+    return sorted(appids, key=int)
+
+
+class VDFNode:
+    def __init__(self, open_token: tuple[str, int, int] | None = None):
+        self.open_token = open_token
+        self.close_token: tuple[str, int, int] | None = None
+        self.entries: list[tuple[str, tuple[str, int, int], tuple[str, int, int] | "VDFNode"]] = []
+
+
+def parse_vdf(text: str) -> VDFNode:
+    tokens = []
+    token_pattern = re.compile(r'//[^\r\n]*|"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+')
+    for match in token_pattern.finditer(text):
+        raw = match.group(0)
+        if raw.startswith("//"):
+            continue
+        tokens.append((raw, match.start(), match.end()))
+
+    def decoded(raw: str) -> str:
+        if raw.startswith('"'):
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("Invalid quoted token in localconfig.vdf") from exc
+        return raw
+
+    def block(index: int, opening: tuple[str, int, int] | None = None):
+        node = VDFNode(opening)
+        while index < len(tokens):
+            key = tokens[index]
+            if key[0] == "}":
+                if opening is None:
+                    raise RuntimeError("Unexpected closing brace in localconfig.vdf")
+                node.close_token = key
+                return node, index + 1
+            if key[0] == "{":
+                raise RuntimeError("Unexpected opening brace in localconfig.vdf")
+            index += 1
+            if index >= len(tokens):
+                raise RuntimeError("Missing value in localconfig.vdf")
+            value = tokens[index]
+            if value[0] == "{":
+                child, index = block(index + 1, value)
+                node.entries.append((decoded(key[0]), key, child))
+            elif value[0] in ("}", "{"):
+                raise RuntimeError("Invalid value in localconfig.vdf")
+            else:
+                node.entries.append((decoded(key[0]), key, value))
+                index += 1
+        if opening is not None:
+            raise RuntimeError("Unclosed brace in localconfig.vdf")
+        return node, index
+
+    root, end = block(0)
+    if end != len(tokens):
+        raise RuntimeError("Unexpected trailing tokens in localconfig.vdf")
+    return root
+
+
+def child_node(node: VDFNode, name: str) -> VDFNode | None:
+    return next((value for key, _, value in node.entries
+                 if key.casefold() == name.casefold() and isinstance(value, VDFNode)), None)
+
+
+def line_indent(text: str, offset: int) -> str:
+    line_start = max(text.rfind("\n", 0, offset), text.rfind("\r", 0, offset)) + 1
+    return re.match(r"[ \t]*", text[line_start:offset]).group(0)
+
+
+def node_indent(text: str, node: VDFNode) -> str:
+    if node.open_token:
+        return line_indent(text, node.open_token[1])
+    return ""
+
+
+def vdf_newline(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def update_localconfig(text: str, appids: list[str]) -> str:
+    root = parse_vdf(text)
+    store = child_node(root, "UserLocalConfigStore")
+    if store is None:
+        raise RuntimeError('Missing "UserLocalConfigStore" in localconfig.vdf')
+    newline = vdf_newline(text)
+    edits: list[tuple[int, int, str]] = []
+
+    streaming = child_node(store, "streaming_v2")
+    if streaming is None:
+        indent = node_indent(text, store) + "\t"
+        close = store.close_token
+        if close is None:
+            raise RuntimeError("Missing UserLocalConfigStore closing brace")
+        close_indent = line_indent(text, close[1])
+        before = text[:close[1]]
+        prefix = "" if before.endswith(("\n", "\r")) else newline
+        rendered = f'{indent}"streaming_v2" {{{newline}{indent}\t"EnableStreaming"\t\t"0"{newline}{indent}}}'
+        text = before + prefix + rendered + newline + close_indent + text[close[1]:]
+        return update_localconfig(text, appids)
+    values = [(key_token, value) for key, key_token, value in streaming.entries
+              if key.casefold() == "enablestreaming" and not isinstance(value, VDFNode)]
+    for key_token, value in values:
+        if value[0] != '"0"':
+            edits.append((value[1], value[2], '"0"'))
+    if not values:
+        indent = node_indent(text, streaming) + "\t"
+        close = streaming.close_token
+        if close is None:
+            raise RuntimeError("Missing streaming_v2 closing brace")
+        close_indent = line_indent(text, close[1])
+        before = text[:close[1]]
+        prefix = "" if before.endswith(("\n", "\r")) else newline
+        text = before + prefix + f'{indent}"EnableStreaming"\t\t"0"' + newline + close_indent + text[close[1]:]
+        return update_localconfig(text, appids)
+
+    apps = child_node(store, "apps")
+    if apps is None:
+        # Insert a complete apps block immediately before UserLocalConfigStore closes.
+        store = child_node(root, "UserLocalConfigStore")
+        close = store.close_token
+        if close is None:
+            raise RuntimeError("Missing UserLocalConfigStore closing brace")
+        store_indent = line_indent(text, store.open_token[1])
+        child_indent = store_indent + "\t"
+        app_indent = child_indent + "\t"
+        blocks = [f'{app_indent}"{appid}" {{{newline}{app_indent}\t"OverlayAppEnable"\t\t"0"{newline}{app_indent}}}'
+                  for appid in appids]
+        rendered = f'{child_indent}"apps" {{{newline}' + (newline.join(blocks) + newline if blocks else "") + f'{child_indent}}}'
+        close_indent = line_indent(text, close[1])
+        before = text[:close[1]]
+        prefix = "" if before.endswith(("\n", "\r")) else newline
+        text = before + prefix + rendered + newline + close_indent + text[close[1]:]
+        return update_localconfig(text, [])
+
+    app_entries = {key: value for key, _, value in apps.entries if isinstance(value, VDFNode)}
+    for appid in appids:
+        app = app_entries.get(appid)
+        if app is None:
+            indent = node_indent(text, apps) + "\t"
+            app_indent = indent + "\t"
+            rendered = f'{indent}"{appid}" {{{newline}{app_indent}"OverlayAppEnable"\t\t"0"{newline}{indent}}}'
+            close = apps.close_token
+            if close is None:
+                raise RuntimeError("Missing apps closing brace")
+            close_indent = line_indent(text, close[1])
+            before = text[:close[1]]
+            prefix = "" if before.endswith(("\n", "\r")) else newline
+            text = before + prefix + rendered + newline + close_indent + text[close[1]:]
+            return update_localconfig(text, [item for item in appids if item != appid])
+        overlay_values = [(key_token, value) for key, key_token, value in app.entries
+                          if key.casefold() == "overlayappenable" and not isinstance(value, VDFNode)]
+        if overlay_values:
+            for _, value in overlay_values:
+                if value[0] != '"0"':
+                    edits.append((value[1], value[2], '"0"'))
+        else:
+            indent = node_indent(text, app) + "\t"
+            close = app.close_token
+            if close is None:
+                raise RuntimeError(f"Missing AppID {appid} closing brace")
+            close_indent = line_indent(text, close[1])
+            before = text[:close[1]]
+            prefix = "" if before.endswith(("\n", "\r")) else newline
+            text = before + prefix + f'{indent}"OverlayAppEnable"\t\t"0"' + newline + close_indent + text[close[1]:]
+            return update_localconfig(text, appids)
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
+def steam_processes() -> list[str]:
+    result = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
+                            text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"Cannot inspect running processes with ps: {result.stderr.strip() or result.returncode}")
+    found = []
+    for line in result.stdout.splitlines():
+        command = line.split(None, 1)[1] if len(line.split(None, 1)) > 1 else ""
+        if re.search(r"(?i)(?:^|[/\\\s])Steam\.exe(?:\s|$)", command) or re.search(
+                r"(?i)(?:^|[/\\\s])wineserver(?:\s|$)", command):
+            found.append(line.strip())
+    return found
+
+
+def ensure_steam_closed(dry_run: bool, skip_running_check: bool) -> None:
+    if dry_run or skip_running_check:
+        return
+    running = steam_processes()
+    if running:
+        raise RuntimeError("Steam.exe or wineserver is running. Close Steam first so Steam does not overwrite localconfig.vdf on exit.")
+
+
 def status(prefix: Path) -> int:
     print(f"Engine root: {ENGINE_CONTENTS}")
     show_config("OUTLIER", target_path(prefix, "outlier"), OUTLIER_KEYS)
@@ -126,6 +341,29 @@ def status(prefix: Path) -> int:
             print("  Guidance: SF6 shader warming is incomplete; allow shader preparation to finish.")
         if sf6.get("EffectQuality", "").strip().upper() == "HIGHEST":
             print("  Guidance: consider lowering SF6 EffectQuality if performance is poor.")
+
+    appids = installed_appids(prefix)
+    for uid, path in steam_localconfigs(prefix):
+        print(f"Steam localconfig ({uid}): {path}")
+        try:
+            text = path.read_text(encoding="utf-8")
+            root = parse_vdf(text)
+            store = child_node(root, "UserLocalConfigStore")
+            streaming = child_node(store, "streaming_v2") if store else None
+            values = [value[0].strip('"') for key, _, value in streaming.entries
+                      if key.casefold() == "enablestreaming" and not isinstance(value, VDFNode)] if streaming else []
+            print(f'  EnableStreaming={values[0] if values else "ABSENT"}')
+            apps = child_node(store, "apps") if store else None
+            app_nodes = {key: value for key, _, value in apps.entries
+                         if isinstance(value, VDFNode)} if apps else {}
+            for appid in appids:
+                app = app_nodes.get(appid)
+                overlay = [value[0].strip('"') for key, _, value in app.entries
+                           if key.casefold() == "overlayappenable" and not isinstance(value, VDFNode)] if app else []
+                state = "disabled" if "0" in overlay else "enabled" if overlay else "enabled/unset"
+                print(f"  AppID {appid}: OverlayAppEnable={state}")
+        except (OSError, RuntimeError) as exc:
+            print(f"  ERROR: cannot inspect localconfig.vdf: {exc}")
 
     matches = sorted(path for profile in user_profiles(prefix)
                      for path in (profile / PARTY_ANIMALS).glob("*/config.ini"))
@@ -147,6 +385,64 @@ def status(prefix: Path) -> int:
     backup_path = prefix / BACKUP_NAME
     print(f"Backup: {'exists' if backup_path.is_file() else 'none'} ({backup_path})")
     return 0
+
+
+def save_steam_originals(prefix: Path, originals: dict[str, bytes], dry_run: bool) -> None:
+    backup_path = prefix / BACKUP_NAME
+    backup = load_backup(backup_path, prefix)
+    if backup is None:
+        backup = {"prefix": str(prefix), "files": {}}
+    else:
+        backup["files"] = dict(backup["files"])
+    added = {name: {"encoding": "base64", "content": base64.b64encode(content).decode("ascii")}
+             for name, content in originals.items() if name not in backup["files"]}
+    if added:
+        backup["files"].update(added)
+        names = ", ".join(added)
+        print(f"Backup: {'would save' if dry_run else 'saved'} original {names} localconfig.vdf to {backup_path}")
+        if not dry_run:
+            prefix.mkdir(parents=True, exist_ok=True)
+            atomic_write(backup_path, json.dumps(backup, ensure_ascii=False, indent=2) + "\n")
+
+
+def apply_steam(prefix: Path, dry_run: bool) -> None:
+    configs = steam_localconfigs(prefix)
+    if not configs:
+        raise RuntimeError(f"No userdata/*/config/localconfig.vdf files found under {prefix / STEAM_ROOT}")
+    appids = installed_appids(prefix)
+    originals: dict[str, bytes] = {}
+    updates: list[tuple[Path, str]] = []
+    for uid, path in configs:
+        original = path.read_bytes()
+        try:
+            text = original.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"localconfig.vdf is not UTF-8: {path}") from exc
+        updated = update_localconfig(text, appids)
+        originals[f"steam:{uid}"] = original
+        updates.append((path, updated))
+    save_steam_originals(prefix, originals, dry_run)
+    for path, updated in updates:
+        if dry_run:
+            print(f"DRY RUN: would disable Remote Play and Steam overlays for installed games in {path}")
+        else:
+            atomic_write_bytes(path, updated.encode("utf-8"))
+            print(f"Updated Steam localconfig.vdf: {path}")
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def replace_setting(text: str, section: str, key: str, value: str) -> str:
@@ -275,7 +571,10 @@ def ini_entries(text: str):
             yield section, match.group(1), match.group(2)
 
 
-def apply(prefix: Path, fps: int, scale: int | None, dry_run: bool, only: str) -> int:
+def apply(prefix: Path, fps: int, scale: int | None, dry_run: bool, only: str,
+          skip_running_check: bool) -> int:
+    if only in ("all", "steam"):
+        ensure_steam_closed(dry_run, skip_running_check)
     if only in ("all", "sf6"):
         apply_sf6(prefix, dry_run)
     if only in ("all", "outlier"):
@@ -284,10 +583,12 @@ def apply(prefix: Path, fps: int, scale: int | None, dry_run: bool, only: str) -
             print("OUTLIER already has bPerformanceMode=True; leaving OUTLIER untouched unless --only outlier is specified")
         else:
             apply_outlier(prefix, fps, scale, dry_run)
+    if only in ("all", "steam"):
+        apply_steam(prefix, dry_run)
     return 0
 
 
-def restore(prefix: Path, dry_run: bool) -> int:
+def restore(prefix: Path, dry_run: bool, skip_running_check: bool) -> int:
     backup_path = prefix / BACKUP_NAME
     backup = load_backup(backup_path, prefix)
     if backup is None:
@@ -295,18 +596,37 @@ def restore(prefix: Path, dry_run: bool) -> int:
     files = backup["files"]
     if not files:
         raise RuntimeError(f"Backup contains no original files: {backup_path}")
-    restore_items: list[tuple[Path, str]] = []
+    restore_items: list[tuple[Path, str | bytes]] = []
+    has_steam = False
     for name, content in files.items():
-        if name not in TARGETS or not isinstance(content, str) or not content:
+        if name.startswith("steam:"):
+            uid = name.removeprefix("steam:")
+            if not uid or not re.fullmatch(r"[A-Za-z0-9_-]+", uid) or not isinstance(content, dict) or content.get("encoding") != "base64" or not isinstance(content.get("content"), str):
+                raise RuntimeError(f"Invalid Steam backup entry in {backup_path}: {name}")
+            try:
+                original = base64.b64decode(content["content"], validate=True)
+            except (ValueError, base64.binascii.Error) as exc:
+                raise RuntimeError(f"Invalid Steam backup bytes in {backup_path}: {name}") from exc
+            target = (prefix / STEAM_ROOT / "userdata" / uid / "config" / "localconfig.vdf").resolve()
+            has_steam = True
+            restore_content: str | bytes = original
+        elif name in TARGETS and isinstance(content, str) and content:
+            target = target_path(prefix, name).resolve()
+            restore_content = content
+        else:
             raise RuntimeError(f"Invalid backup entry in {backup_path}: {name}")
-        target = target_path(prefix, name).resolve()
         if not target.is_relative_to(prefix):
             raise RuntimeError(f"Invalid path in backup: {name}")
-        restore_items.append((target, content))
+        restore_items.append((target, restore_content))
+    if has_steam:
+        ensure_steam_closed(dry_run, skip_running_check)
     for target, content in restore_items:
         print(f"{'DRY RUN: would restore' if dry_run else 'Restore'}: {target}")
         if not dry_run:
-            atomic_write(target, content)
+            if isinstance(content, bytes):
+                atomic_write_bytes(target, content)
+            else:
+                atomic_write(target, content)
     if dry_run:
         print(f"DRY RUN: would remove backup {backup_path}")
     else:
@@ -325,12 +645,16 @@ def main() -> int:
     apply_parser = commands.add_parser("apply", help="tune OUTLIER settings")
     apply_parser.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
     apply_parser.add_argument("--dry-run", action="store_true")
-    apply_parser.add_argument("--only", choices=("all", "sf6", "outlier"), default="all")
+    apply_parser.add_argument("--only", choices=("all", "sf6", "outlier", "steam"), default="all")
+    apply_parser.add_argument("--skip-running-check", action="store_true",
+                              help="skip the Steam/wineserver process check")
     apply_parser.add_argument("--outlier-fps", type=int, default=60)
     apply_parser.add_argument("--outlier-scale", type=int)
     restore_parser = commands.add_parser("restore", help="restore saved original settings")
     restore_parser.add_argument("--prefix", type=Path, default=argparse.SUPPRESS)
     restore_parser.add_argument("--dry-run", action="store_true")
+    restore_parser.add_argument("--skip-running-check", action="store_true",
+                                help="skip the Steam/wineserver process check")
     args = parser.parse_args()
     prefix = args.prefix.expanduser().resolve()
     try:
@@ -341,8 +665,9 @@ def main() -> int:
                 raise RuntimeError("--outlier-fps must be a positive integer")
             if args.outlier_scale is not None and args.outlier_scale <= 0:
                 raise RuntimeError("--outlier-scale must be a positive integer")
-            return apply(prefix, args.outlier_fps, args.outlier_scale, args.dry_run, args.only)
-        return restore(prefix, args.dry_run)
+            return apply(prefix, args.outlier_fps, args.outlier_scale, args.dry_run, args.only,
+                         args.skip_running_check)
+        return restore(prefix, args.dry_run, args.skip_running_check)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

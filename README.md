@@ -134,8 +134,11 @@ open -a "$HOME/Applications/MacSteamLauncher.app" --args sf6 --backend d3dmetal 
 ```sh
 ./scripts/tune-games status
 ./scripts/tune-games apply --only sf6
+./scripts/tune-games apply --only steam
 ./scripts/tune-games restore
 ```
+
+`apply --only steam`はRemote Playをオフにし、インストール済みゲームのSteamオーバーレイをまとめてオフにします。
 
 変更内容を先に確認するには`apply --dry-run`を使います。
 
